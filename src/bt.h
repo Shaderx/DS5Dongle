@@ -41,6 +41,10 @@ std::vector<uint8_t> get_feature_data_live(uint8_t reportId, uint16_t timeout_ms
 void init_feature();
 void set_feature_data(uint8_t reportId, uint8_t* data,uint16_t len);
 void bt_inquiring_led();
+#if ENABLE_DUAL_MODE
+void bt_dual_task();
+void bt_dual_show_forget(bool pending);
+#endif
 // BOOTSEL button actions, dispatched from button_functions.cpp.
 void bt_bootsel_click_action();
 void bt_bootsel_hold_action();

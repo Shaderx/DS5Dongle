@@ -52,8 +52,13 @@ message(STATUS "DS5Dongle build target -- PICO_BOARD_HEADER_DIRS=${PICO_BOARD_HE
 #set(PICO_CYW43_SUPPORTED 1)
 #set(PICO_CYW43_ARCH_THREADSAFE_BACKGROUND 1)
 
+option(ENABLE_DUAL_MODE "Enable the Pico 2 W forwarding/fishing handoff" OFF)
 option(ENABLE_SERIAL "Enable USB CDC serial printf output" OFF)
 option(ENABLE_GAMEPAD_MACRO "Enable BOOTSEL gamepad recording and persistent playback" ON)
+if (ENABLE_DUAL_MODE AND (NOT PICO_BOARD STREQUAL "pico2_w" OR ENABLE_GAMEPAD_MACRO OR ENABLE_SERIAL))
+    message(FATAL_ERROR "Dual mode requires pico2_w, ENABLE_GAMEPAD_MACRO=OFF and ENABLE_SERIAL=OFF")
+endif ()
+
 if (ENABLE_SERIAL)
         set(ENABLE_SERIAL_VALUE 1)
 else ()
@@ -72,7 +77,7 @@ else()
     set(ENABLE_DEBUG_VALUE 0)
 endif ()
 option(ENABLE_BATT_LED "Blink Pico LED when DualSense battery is low (<=10%)" ON)
-if (ENABLE_BATT_LED AND NOT ENABLE_GAMEPAD_MACRO)
+if (ENABLE_BATT_LED AND NOT ENABLE_GAMEPAD_MACRO AND NOT ENABLE_DUAL_MODE)
         set(ENABLE_BATT_LED_VALUE 1)
 else ()
         set(ENABLE_BATT_LED_VALUE 0)
@@ -144,7 +149,7 @@ else ()
         target_compile_definitions(ds5-bridge PRIVATE ENABLE_GAMEPAD_MACRO=0)
 endif ()
 
-if (ENABLE_BATT_LED AND NOT ENABLE_GAMEPAD_MACRO)
+if (ENABLE_BATT_LED AND NOT ENABLE_GAMEPAD_MACRO AND NOT ENABLE_DUAL_MODE)
         target_sources(ds5-bridge PRIVATE src/battery_led.cpp)
 endif ()
 
@@ -317,6 +322,7 @@ target_compile_definitions(ds5-bridge PRIVATE
         PICO_STDIO_USB_ENABLE_RESET_VIA_BAUD_RATE=0
         PICO_STDIO_USB_ENABLE_RESET_VIA_VENDOR_INTERFACE=0
         ENABLE_VERBOSE=${ENABLE_VERBOSE_VALUE}
+        ENABLE_DUAL_MODE=$<BOOL:${ENABLE_DUAL_MODE}>
         ENABLE_BATT_LED=${ENABLE_BATT_LED_VALUE}
         SYS_CLOCK_KHZ=${SYS_CLOCK_KHZ_VALUE}
         DISABLE_SPEAKER_PROC=${DISABLE_SPEAKER_PROC_VALUE}
@@ -374,5 +380,10 @@ target_link_libraries(ds5-bridge
         wdl_resampler
         opus
 )
+
+if (ENABLE_DUAL_MODE)
+    target_compile_definitions(ds5-bridge PRIVATE ENABLE_EXPLICIT_LINK_KEY_REPLY)
+    target_link_options(ds5-bridge PRIVATE "-Wl,--print-memory-usage")
+endif ()
 
 pico_add_extra_outputs(ds5-bridge)

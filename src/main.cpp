@@ -28,6 +28,9 @@
 #include "cmd.h"
 #include "status_gpio.h"
 #include "macro/macro.h"
+#if ENABLE_DUAL_MODE
+#include "dual_mode/handoff.hpp"
+#endif
 #if ENABLE_BATT_LED
 #include "battery_led.h"
 #endif
@@ -339,6 +342,15 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
 }
 
 int main() {
+#if ENABLE_DUAL_MODE
+    // Consume the one-shot request before starting USB, the radio or core 1.
+    if (dual_mode::take_fishing_request()) {
+        alignas(4) static uint8_t workarea[4096];
+        const int result = rom_chain_image(workarea, sizeof(workarea),
+            XIP_BASE + dual_mode::fishing_offset, dual_mode::fishing_window);
+        printf("[BOOT] Fishing image launch failed (%d)\n", result);
+    }
+#endif
 #if SYS_CLOCK_KHZ != 150000
     vreg_set_voltage(VREG_VOLTAGE_1_20);
     sleep_ms(1000);
@@ -383,7 +395,7 @@ int main() {
             tight_loop_contents();
         }
     }
-#if !ENABLE_GAMEPAD_MACRO
+#if !ENABLE_GAMEPAD_MACRO && !ENABLE_DUAL_MODE
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
 #endif
 
@@ -395,7 +407,7 @@ int main() {
     battery_led_init();
 #endif
 
-#if !ENABLE_SERIAL && !ENABLE_GAMEPAD_MACRO
+#if !ENABLE_SERIAL && !ENABLE_GAMEPAD_MACRO && !ENABLE_DUAL_MODE
     if (watchdog_caused_reboot()) {
         printf("Rebooted by Watchdog!\n");
         // 当崩溃重启以后，闪三下灯
@@ -412,6 +424,9 @@ int main() {
     }
 #endif
 
+#if ENABLE_DUAL_MODE
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, true);
+#endif
     wake_init();
 
     gpio_on_disconnect();

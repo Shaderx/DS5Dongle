@@ -24,6 +24,10 @@
 #include "wake.h"
 #include "usb.h"
 #include "macro/macro.h"
+#if ENABLE_DUAL_MODE
+#include "dual_mode/gesture.hpp"
+#include "dual_mode/pairing.hpp"
+#endif
 #if ENABLE_GAMEPAD_MACRO
 #include "macro/bt_pairing.hpp"
 #endif
@@ -53,6 +57,19 @@ static bd_addr_t current_device_addr;
 static bool device_found = false;
 static bool new_pair = false; // 只有新匹配的设备才用创建channel，自动重连走的是service
 bool bt_inquiring = false;
+#if ENABLE_DUAL_MODE
+using dual_mode::Dial;
+static Dial dual_dial = Dial::None;
+static bool dual_ready = false;
+static bool dual_pair_requested = false;
+static bool dual_forget_pending = false;
+static bd_addr_t dual_saved[NVM_NUM_LINK_KEYS];
+static unsigned dual_saved_count = 0;
+static unsigned dual_saved_next = 0;
+static dual_mode::PairingAccess dual_pairing_access() {
+    return {dual_ready, dual_pair_requested, bt_inquiring, device_found, dual_dial};
+}
+#endif
 #if ENABLE_GAMEPAD_MACRO
 static dongle_macro::BluetoothPairing bt_pairing(bt_inquiring);
 #endif
@@ -159,6 +176,16 @@ void bt_l2cap_init() {
     l2cap_init();
 }
 
+#if ENABLE_DUAL_MODE
+static bool bt_blacklist_contains(bd_addr_t addr);
+
+static bool dual_has_bond(bd_addr_t addr) {
+    link_key_t key;
+    link_key_type_t type = INVALID_LINK_KEY;
+    return !bt_blacklist_contains(addr) && gap_get_link_key_for_bd_addr(addr, key, &type);
+}
+#endif
+
 int bt_init() {
     queue_init(&send_fifo, sizeof(send_element), 10);
 
@@ -177,6 +204,14 @@ int bt_init() {
     gap_register_classic_connection_filter([](bd_addr_t, hci_link_type_t) {
         return bt_pairing.accepts_connection() ? 1 : 0;
     });
+#elif ENABLE_DUAL_MODE
+    gap_ssp_set_auto_accept(false);
+    gap_register_classic_connection_filter([](bd_addr_t addr, hci_link_type_t type) {
+        return type == HCI_LINK_TYPE_ACL
+            && dual_pairing_access().accepts_incoming(acl_handle != HCI_CON_HANDLE_INVALID)
+            && dual_has_bond(addr) ? 1 : 0;
+    });
+    gap_connectable_control(1);
 #else
     gap_connectable_control(1);
     gap_discoverable_control(1);
@@ -312,6 +347,52 @@ void bt_blacklist_persist_if_dirty() {
     bt_blacklist_persist();
 }
 
+#if ENABLE_DUAL_MODE
+static void dual_load_saved() {
+    btstack_link_key_iterator_t it;
+    if (!gap_link_key_iterator_init(&it)) return;
+    bd_addr_t addr;
+    link_key_t key;
+    link_key_type_t type;
+    while (dual_saved_count < NVM_NUM_LINK_KEYS && gap_link_key_iterator_get_next(&it, addr, key, &type)) {
+        if (!bt_blacklist_contains(addr)) bd_addr_copy(dual_saved[dual_saved_count++], addr);
+    }
+    gap_link_key_iterator_done(&it);
+}
+
+static void dual_dial_controller(Dial intent, const uint8_t* addr) {
+    dual_dial = intent;
+    new_pair = intent == Dial::Fresh;
+    if (addr != current_device_addr) bd_addr_copy(current_device_addr, addr);
+    if (hci_send_cmd(&hci_create_connection, current_device_addr,
+                     hci_usable_acl_packet_types(), 0, 0, 0, 1) != ERROR_CODE_SUCCESS) {
+        dual_dial = Dial::None;
+        new_pair = false;
+        device_found = false;
+    }
+}
+
+void bt_dual_task() {
+    if (!dual_ready || acl_handle != HCI_CON_HANDLE_INVALID || dual_dial != Dial::None
+        || bt_inquiring || !hci_can_send_command_packet_now()) return;
+    if (dual_pair_requested) {
+        device_found = false;
+        if (gap_inquiry_start(23) == ERROR_CODE_SUCCESS) {
+            dual_pair_requested = false;
+            bt_inquiring = true;
+        }
+    } else if (device_found) {
+        dual_dial_controller(Dial::Fresh, current_device_addr);
+    } else if (dual_saved_next < dual_saved_count) {
+        dual_dial_controller(Dial::Saved, dual_saved[dual_saved_next++]);
+    }
+}
+
+void bt_dual_show_forget(bool pending) {
+    dual_forget_pending = pending;
+}
+#endif
+
 // BOOTSEL click action: trigger a fresh inquiry to pair another controller.
 // If currently connected, disconnect (which triggers inquiry restart via the
 // disconnect handler) - link key is preserved so the disconnected controller
@@ -322,6 +403,11 @@ void bt_bootsel_click_action() {
     // In macro mode only the six-second gesture calls this action. Track the
     // ACL, including HID setup, so switching cannot race a pending connection.
     if (bt_pairing.open(acl_handle != HCI_CON_HANDLE_INVALID)) bt_disconnect();
+#elif ENABLE_DUAL_MODE
+    if (bt_inquiring || device_found || dual_dial == Dial::Fresh) return;
+    dual_pair_requested = true;
+    dual_saved_next = dual_saved_count;
+    if (acl_handle != HCI_CON_HANDLE_INVALID) gap_disconnect(acl_handle);
 #else
     if (hid_interrupt_cid != 0) {
         bt_disconnect();
@@ -340,6 +426,18 @@ void bt_bootsel_click_action() {
 // Triggers a six-flash LED confirmation via bt_inquiring_led().
 void bt_bootsel_hold_action() {
     printf("[BT] BOOTSEL held - clearing all pairings\n");
+#if ENABLE_DUAL_MODE
+    if (!dual_ready) return;
+    dual_pair_requested = false;
+    dual_saved_next = dual_saved_count;
+    device_found = false;
+    if (bt_inquiring) {
+        bt_inquiring = false;
+        gap_inquiry_stop();
+    }
+    dual_dial = Dial::None;
+    new_pair = false;
+#endif
 
     // Additive + de-duped: merge the currently-stored controllers into the
     // EXISTING blacklist. Do NOT reset the list first -- on a second hold no link
@@ -359,10 +457,17 @@ void bt_bootsel_hold_action() {
 
     // Belt + suspenders: if connected, blacklist the live controller's MAC too
     // (its key may not be persisted yet), then drop the link.
+#if ENABLE_DUAL_MODE
+    if (acl_handle != HCI_CON_HANDLE_INVALID) {
+        bt_blacklist_add_unique(current_device_addr);
+        gap_disconnect(acl_handle);
+    }
+#else
     if (hid_interrupt_cid != 0) {
         bt_blacklist_add_unique(current_device_addr);
         bt_disconnect();
     }
+#endif
     gap_delete_all_link_keys();
     bt_blacklist_persist();
     printf("[BT] All link keys deleted; %d MAC(s) blacklisted persistently\n",
@@ -373,6 +478,19 @@ void bt_bootsel_hold_action() {
 }
 
 void bt_inquiring_led() {
+#if ENABLE_DUAL_MODE
+    static bool led_on = true;
+    const uint32_t now = to_ms_since_boot(get_absolute_time());
+    const uint32_t since_forget = now - bt_clear_flash_last_toggle_ms;
+    if (since_forget >= 1200) bt_clear_flash_toggles_remaining = 0;
+    const bool desired = dual_mode::forwarding_led(now,
+        dual_pairing_access().fresh_pending(), dual_forget_pending,
+        bt_clear_flash_toggles_remaining != 0, since_forget);
+    if (desired != led_on) {
+        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, desired);
+        led_on = desired;
+    }
+#else
 #if ENABLE_GAMEPAD_MACRO
     return;
 #endif
@@ -403,6 +521,7 @@ void bt_inquiring_led() {
         led_status = !led_status;
         cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led_status);
     }
+#endif
 }
 
 // Returns true when the advertised device name starts with "DualSense"
@@ -430,6 +549,9 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                 bt_blacklist_load();
 #if ENABLE_GAMEPAD_MACRO
                 bt_pairing.stack_ready();
+#elif ENABLE_DUAL_MODE
+                dual_load_saved();
+                dual_ready = true;
 #else
                 printf("[BT] Stack ready, start inquiry\n");
                 gap_inquiry_start(30);
@@ -447,6 +569,8 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
         case GAP_EVENT_INQUIRY_RESULT: {
 #if ENABLE_GAMEPAD_MACRO
             if (!bt_pairing.accepts_result()) break;
+#elif ENABLE_DUAL_MODE
+            if (!bt_inquiring) break;
 #endif
             if (device_found) break; // already latched a target, keep first match
 
@@ -483,6 +607,12 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             printf("[HCI] Inquiry complete.\n");
 #if ENABLE_GAMEPAD_MACRO
             if (!bt_pairing.inquiry_complete(device_found, macro_keep_usb())) break;
+#elif ENABLE_DUAL_MODE
+            // BTstack emits GAP completion for both natural finish and cancel.
+            if (event_type != GAP_EVENT_INQUIRY_COMPLETE || !bt_inquiring) break;
+            bt_inquiring = false;
+            // The foreground task starts the page once an HCI command is free.
+            break;
 #else
             bt_inquiring = false;
 #endif
@@ -513,9 +643,15 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
 #endif
                 // gap_inquiry_start(30);
             }
+#if ENABLE_DUAL_MODE
+            if (opcode == HCI_OPCODE_HCI_CREATE_CONNECTION && status != ERROR_CODE_SUCCESS)
+                dual_dial = Dial::None;
+            if (opcode == HCI_OPCODE_HCI_INQUIRY && status != ERROR_CODE_SUCCESS) bt_inquiring = false;
+#else
             if (opcode == HCI_OPCODE_HCI_INQUIRY_CANCEL) {
                 bt_inquiring = false;
             }
+#endif
 #if ENABLE_GAMEPAD_MACRO
             if (opcode == HCI_OPCODE_HCI_INQUIRY && status != ERROR_CODE_SUCCESS) {
                 // BTstack returns to idle on rejection without a completion event.
@@ -546,6 +682,20 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                 bd_addr_t conn_addr;
                 hci_event_connection_complete_get_bd_addr(packet, conn_addr);
 
+#if ENABLE_DUAL_MODE
+                if (hci_event_connection_complete_get_link_type(packet) != HCI_LINK_TYPE_ACL) break;
+                const bool outgoing = dual_dial != Dial::None && bd_addr_cmp(conn_addr, current_device_addr) == 0;
+                const bool bonded = dual_dial != Dial::Fresh && dual_has_bond(conn_addr);
+                if (!dual_pairing_access().accepts_acl(
+                        outgoing, acl_handle != HCI_CON_HANDLE_INVALID, bonded)) {
+                    if (outgoing) {
+                        dual_dial = Dial::None;
+                        new_pair = false;
+                    }
+                    gap_disconnect(handle);
+                    break;
+                }
+#endif
 #if ENABLE_GAMEPAD_MACRO
                 // BTstack may auto-accept before our request rejection runs.
                 // Standby must also reject that completed ACL before auth/HID.
@@ -582,7 +732,9 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                 device_found = false;
                 new_pair = false;
                 printf("[HCI] ACL connect failed status=0x%02X\n", status);
-#if ENABLE_GAMEPAD_MACRO
+#if ENABLE_DUAL_MODE
+                if (acl_handle == HCI_CON_HANDLE_INVALID) dual_dial = Dial::None;
+#elif ENABLE_GAMEPAD_MACRO
                 bt_pairing.finish(macro_keep_usb());
 #endif
                 // gap_inquiry_start(30);
@@ -593,6 +745,16 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
         case HCI_EVENT_LINK_KEY_REQUEST: {
             bd_addr_t addr;
             hci_event_link_key_request_get_bd_addr(packet, addr);
+#if ENABLE_DUAL_MODE
+            // Only a discovered device from an explicit scan can replace a
+            // stale key. Keep the old record until SSP supplies a new key.
+            link_key_t key{};
+            link_key_type_t type = INVALID_LINK_KEY;
+            if (dual_dial != Dial::Fresh && !bt_blacklist_contains(addr)) {
+                if (!gap_get_link_key_for_bd_addr(addr, key, &type)) type = INVALID_LINK_KEY;
+            }
+            gap_send_link_key_response(addr, key, type);
+#else
             link_key_t link_key;
             link_key_type_t link_key_type;
             bool link = gap_get_link_key_for_bd_addr(addr, link_key, &link_key_type);
@@ -609,33 +771,54 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                 printf("[HCI] Link key request from %s, no key, force re-pair\n", bd_addr_to_str(addr));
                 hci_send_cmd(&hci_link_key_request_negative_reply, addr);
             }
+#endif
             break;
         }
 
         case HCI_EVENT_USER_CONFIRMATION_REQUEST: {
             bd_addr_t addr;
             hci_event_user_confirmation_request_get_bd_addr(packet, addr);
+#if ENABLE_DUAL_MODE
+            const bool current_acl = acl_handle != HCI_CON_HANDLE_INVALID
+                                  && bd_addr_cmp(addr, current_device_addr) == 0;
+            if (dual_pairing_access().accepts_confirmation(current_acl)) {
+                gap_ssp_confirmation_response(addr);
+            } else {
+                gap_ssp_confirmation_negative(addr);
+            }
+#else
             printf("[HCI] User confirmation request from %s, accept\n", bd_addr_to_str(addr));
             hci_send_cmd(&hci_user_confirmation_request_reply, addr);
+#endif
             break;
         }
 
         case HCI_EVENT_PIN_CODE_REQUEST: {
             bd_addr_t addr;
             hci_event_pin_code_request_get_bd_addr(packet, addr);
+#if ENABLE_DUAL_MODE
+            hci_send_cmd(&hci_pin_code_request_negative_reply, addr);
+#else
             printf("[HCI] Legacy pin request from %s, reply 0000\n", bd_addr_to_str(addr));
             gap_pin_code_response(addr, "0000");
+#endif
             break;
         }
 
         case HCI_EVENT_AUTHENTICATION_COMPLETE: {
             const uint8_t status = hci_event_authentication_complete_get_status(packet);
             const hci_con_handle_t handle = hci_event_authentication_complete_get_connection_handle(packet);
+#if ENABLE_DUAL_MODE
+            if (handle != acl_handle) break;
+#endif
 #if ENABLE_GAMEPAD_MACRO
             if (!bt_pairing.accepts_security_event(handle, acl_handle)) break;
 #endif
             printf("[HCI] Authentication complete handle=0x%04X status=0x%02X\n", handle, status);
             if (status != ERROR_CODE_SUCCESS) {
+#if ENABLE_DUAL_MODE
+                gap_disconnect(handle);
+#else
                 // Only a rejected or missing key means the pairing is gone. Other
                 // failures (a timeout, the link dropping mid-way) keep the key,
                 // so the controller can reconnect with PS without pairing again.
@@ -652,6 +835,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
 #else
                 gap_inquiry_start(30);
 #endif
+#endif
             } else {
                 hci_send_cmd(&hci_set_connection_encryption, handle, 1);
             }
@@ -664,11 +848,18 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
 #if ENABLE_GAMEPAD_MACRO
             if (!bt_pairing.accepts_security_event(handle, acl_handle)) break;
 #endif
+#if ENABLE_DUAL_MODE
+            if (handle != acl_handle) break;
+#endif
             const uint8_t enabled = hci_event_encryption_change_get_encryption_enabled(packet);
             printf("[HCI] Encryption change handle=0x%04X status=0x%02X enabled=%u\n", handle, status, enabled);
             if (status == ERROR_CODE_SUCCESS && enabled) {
                 printf("[L2CAP] Open HID channels\n");
-                if (new_pair) {
+                if (new_pair
+#if ENABLE_DUAL_MODE
+                    || dual_dial == Dial::Saved
+#endif
+                ) {
                     if (hid_control_cid == 0) {
                         l2cap_create_channel(l2cap_packet_handler, current_device_addr, PSM_HID_CONTROL, MTU_CONTROL,
                                              &hid_control_cid);
@@ -679,6 +870,10 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
         }
 
         case HCI_EVENT_CONNECTION_REQUEST: {
+#if ENABLE_DUAL_MODE
+            // BTstack already applies the registered filter and handles accept.
+            break;
+#else
             bd_addr_t addr;
             hci_event_connection_request_get_bd_addr(packet, addr);
             const uint32_t cod = hci_event_connection_request_get_class_of_device(packet);
@@ -707,10 +902,11 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                 hci_send_cmd(&hci_accept_connection_request, addr, 0x01);
             }
             break;
+#endif
         }
 
         case HCI_EVENT_DISCONNECTION_COMPLETE: {
-#if ENABLE_GAMEPAD_MACRO
+#if ENABLE_GAMEPAD_MACRO || ENABLE_DUAL_MODE
             // A rejected auto-accepted ACL never became the active controller.
             if (hci_event_disconnection_complete_get_connection_handle(packet) != acl_handle) break;
 #endif
@@ -726,7 +922,9 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
 #endif
 #if !ENABLE_GAMEPAD_MACRO
             gap_connectable_control(1);
+#if !ENABLE_DUAL_MODE
             gap_discoverable_control(1);
+#endif
 #endif
             const uint8_t reason = hci_event_disconnection_complete_get_reason(packet);
             device_found = false;
@@ -737,6 +935,8 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             hid_interrupt_cid = 0;
 #if ENABLE_GAMEPAD_MACRO
             bt_pairing.disconnected(macro_keep_usb());
+#elif ENABLE_DUAL_MODE
+            dual_dial = Dial::None;
 #endif
             gpio_on_disconnect();
             wake_on_bt_disconnect();
@@ -747,7 +947,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
 #endif
             while (queue_try_remove(&send_fifo, NULL)) {
             }
-#if !ENABLE_GAMEPAD_MACRO
+#if !ENABLE_GAMEPAD_MACRO && !ENABLE_DUAL_MODE
             cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
 #endif
 #if ENABLE_BATT_LED
@@ -865,7 +1065,11 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                     const auto mtu = l2cap_get_remote_mtu_for_local_cid(hid_control_cid);
                     printf("[L2CAP] Remote Control MTU: %d\n", mtu);
 
-                    if (new_pair) {
+                    if (new_pair
+#if ENABLE_DUAL_MODE
+                        || dual_dial == Dial::Saved
+#endif
+                    ) {
                         printf("[L2CAP] Opening interrupt channel\n");
                         l2cap_create_channel(l2cap_packet_handler, current_device_addr, PSM_HID_INTERRUPT,
                                              MTU_INTERRUPT,
@@ -879,7 +1083,12 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                     // blacklist (treated as user-explicit re-pair in PS+Share mode).
                     bt_blacklist_remove(current_device_addr);
 
-#if !ENABLE_GAMEPAD_MACRO
+#if ENABLE_DUAL_MODE
+                    dual_dial = Dial::None;
+                    dual_saved_next = dual_saved_count;
+                    device_found = false;
+                    new_pair = false;
+#elif !ENABLE_GAMEPAD_MACRO
                     if (!get_config().disable_pico_led) {
                         cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, true);
                     }

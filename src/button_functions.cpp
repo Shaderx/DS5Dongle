@@ -15,12 +15,16 @@
 #include "hardware/structs/ioqspi.h"
 #include "hardware/structs/sio.h"
 #include "pico/bootrom.h"
+#if ENABLE_DUAL_MODE
+#include "dual_mode/gesture.hpp"
+#include "dual_mode/handoff.hpp"
+#endif
 #if PICO_RP2350
 #include "hardware/regs/sio.h"
 #endif
 
 // Gesture thresholds, in samples at the 100 ms (10 Hz) poll cadence.
-#if !ENABLE_GAMEPAD_MACRO
+#if !ENABLE_GAMEPAD_MACRO && !ENABLE_DUAL_MODE
 static constexpr int HOLD_SAMPLES = 15;         // ~1.5 s held -> clear all pairings
 static constexpr int CLICK_WINDOW_SAMPLES = 5;  // ~500 ms allowed between clicks
 
@@ -40,6 +44,7 @@ static uint32_t button_last_check_ms = 0;
 static void __no_inline_not_in_flash_func(button_read_cb)(void *param) {
     bool *out = (bool *) param;
     const uint CS_PIN_INDEX = 1;
+    const uint32_t previous = ioqspi_hw->io[CS_PIN_INDEX].ctrl & IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS;
 
     hw_write_masked(&ioqspi_hw->io[CS_PIN_INDEX].ctrl,
                     GPIO_OVERRIDE_LOW << IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_LSB,
@@ -54,7 +59,7 @@ static void __no_inline_not_in_flash_func(button_read_cb)(void *param) {
 #endif
 
     hw_write_masked(&ioqspi_hw->io[CS_PIN_INDEX].ctrl,
-                    GPIO_OVERRIDE_NORMAL << IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_LSB,
+                    previous,
                     IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS);
 }
 
@@ -63,12 +68,16 @@ static bool button_read_bootsel(bool& pressed) {
     // 100 ms timeout for the safe-state coordination; the poll is gated on the
     // 10 Hz cadence and the safe-execute parks core1, so this never runs during
     // active audio reads anyway.
+#if ENABLE_DUAL_MODE
+    int rc = flash_safe_execute(button_read_cb, &pressed, 1);
+#else
     int rc = flash_safe_execute(button_read_cb, &pressed, 100);
+#endif
     return rc == PICO_OK;
 }
 
 // Act on a completed click sequence once the inter-click window closes.
-#if !ENABLE_GAMEPAD_MACRO
+#if !ENABLE_GAMEPAD_MACRO && !ENABLE_DUAL_MODE
 static void button_dispatch(int clicks) {
     if (clicks <= 1) {
         bt_bootsel_click_action(); // single click -> pair / switch controller
@@ -98,14 +107,31 @@ void button_check() {
     // uses flash_safe_execute(), which parks core1 (the audio core) for the QSPI
     // CSn float -- see flash_safe_execute_core_init() and PICO_FLASH_ASSUME_CORE1_SAFE=0.
     uint32_t now = to_ms_since_boot(get_absolute_time());
-    if (now - button_last_check_ms < 100) return;
+#if ENABLE_DUAL_MODE
+    constexpr uint32_t poll_ms = 10;
+#else
+    constexpr uint32_t poll_ms = 100;
+#endif
+    if (now - button_last_check_ms < poll_ms) return;
     button_last_check_ms = now;
 
     bt_blacklist_persist_if_dirty();
 
     bool pressed = false;
     const bool valid = button_read_bootsel(pressed);
-#if ENABLE_GAMEPAD_MACRO
+#if ENABLE_DUAL_MODE
+    static dual_mode::Bootsel gesture;
+    bt_dual_task();
+    if (valid) {
+        switch (gesture.sample(now, pressed, true)) {
+            case dual_mode::Action::Switch: dual_mode::switch_mode(true); break;
+            case dual_mode::Action::Pair: bt_bootsel_click_action(); break;
+            case dual_mode::Action::Forget: bt_bootsel_hold_action(); break;
+            case dual_mode::Action::None: break;
+        }
+    }
+    bt_dual_show_forget(gesture.forget_pending(now) || gesture.forget_hold(now));
+#elif ENABLE_GAMEPAD_MACRO
     // Two equal valid samples debounce BOOTSEL. A failed sample cannot release it.
     static bool candidate = false;
     static unsigned same_samples = 0;
