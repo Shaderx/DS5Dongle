@@ -15,6 +15,10 @@ PRESERVED_START = 0x103DC000  # Macro records, then config and Bluetooth.
 PAGE_SIZE = 256
 SECTOR_SIZE = 4096
 ARM_SECURE_FAMILY = 0xE48BFF59
+ABSOLUTE_FAMILY = 0xE48BFF57
+SDK_MARKER_ADDRESS = 0x10FFFF00
+DUAL_MARKER_ADDRESS = FISHING_LIMIT - PAGE_SIZE
+STANDALONE_MARKER_ADDRESS = FISHING_BASE - PAGE_SIZE
 
 
 def require(condition, message):
@@ -22,7 +26,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def uf2_pages(path, require_marker=False):
+def uf2_pages(path, marker_address=None):
     image = path.read_bytes()
     require(len(image) % 512 == 0 and image, f"{path}: invalid UF2 length")
     pages = {}
@@ -37,10 +41,10 @@ def uf2_pages(path, require_marker=False):
             == (0x0A324655, 0x9E5D5157, 0x0AB16F30), f"{path}: invalid UF2 magic",
         )
         data = block[32:32 + length]
-        if address == 0x10FFFF00:
+        if family == ABSOLUTE_FAMILY:
             require(
-                offset == 0 and (flags, length, number, total, family)
-                == (0xA000, PAGE_SIZE, 0, 2, 0xE48BFF57)
+                offset == 0 and address == (marker_address or SDK_MARKER_ADDRESS)
+                and (flags, length, number, total) == (0xA000, PAGE_SIZE, 0, 2)
                 and data == bytes([0xEF]) * PAGE_SIZE
                 and struct.unpack_from("<I", block, 288)[0] == 0x9957E304,
                 f"{path}: invalid RP2350-E10 metadata block",
@@ -56,8 +60,28 @@ def uf2_pages(path, require_marker=False):
         totals.add(total)
     require(totals == {len(pages)} and numbers == list(range(len(pages))),
             f"{path}: invalid page count or numbering")
-    require(has_marker or not require_marker, f"{path}: RP2350-E10 metadata block missing")
+    require(has_marker or marker_address is None, f"{path}: RP2350-E10 metadata block missing")
     return pages
+
+
+def retarget_marker(source, output, marker_address, start, end):
+    pages = uf2_pages(source, SDK_MARKER_ADDRESS)
+    sector = marker_address // SECTOR_SIZE * SECTOR_SIZE
+    require(start <= sector and sector + SECTOR_SIZE <= min(end, PRESERVED_START),
+            "RP2350-E10 workaround sector is outside its firmware window")
+    require(all(address // SECTOR_SIZE * SECTOR_SIZE != sector for address in pages),
+            "RP2350-E10 workaround sector overlaps image data")
+    # RP2350 A2 writes this absolute block. The default SDK address aliases
+    # the last physical sector of the 4 MiB flash, including legacy config.
+    image = bytearray(source.read_bytes())
+    struct.pack_into("<I", image, 12, marker_address)
+    output.write_bytes(image)
+    require(uf2_pages(output, marker_address) == pages, "Retargeted UF2 page mismatch")
+
+
+def package_rollback(source, output):
+    check_image(uf2_pages(source), FLASH_BASE, FISHING_BASE)
+    retarget_marker(source, output, STANDALONE_MARKER_ADDRESS, FLASH_BASE, FISHING_BASE)
 
 
 def check_image(pages, start, end):
@@ -88,6 +112,7 @@ def package(tool, forwarding, receiver_bin, output):
         sealed = temporary / "receiver.bin"
         secondary_uf2 = temporary / "receiver.uf2"
         combined = temporary / "combined.uf2"
+        checked = temporary / "checked.uf2"
         picotool(tool, "seal", "--hash", receiver_bin, sealed)
         metadata = picotool(tool, "info", "-m", sealed)
         require("hash:                verified" in metadata, "Receiver IMAGE_DEF hash did not verify")
@@ -103,23 +128,33 @@ def package(tool, forwarding, receiver_bin, output):
             for address, data in uf2_pages(secondary_uf2).items()
         }
         check_image(secondary, FISHING_BASE, FISHING_LIMIT)
-        require(uf2_pages(combined, require_marker=True) == (primary | secondary), "Combined UF2 page mismatch")
-        primary_metadata = picotool(tool, "info", "-m", combined)
+        retarget_marker(combined, checked, DUAL_MARKER_ADDRESS, FISHING_BASE, FISHING_LIMIT)
+        require(uf2_pages(checked, DUAL_MARKER_ADDRESS) == (primary | secondary), "Combined UF2 page mismatch")
+        primary_metadata = picotool(tool, "info", "-m", checked)
         require("block type:          image def" in primary_metadata
                 and "partition table" not in primary_metadata, "Invalid primary boot metadata")
-        combined.replace(output)
+        checked.replace(output)
     print(f"Installer SHA-256 {hashlib.sha256(output.read_bytes()).hexdigest()}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--picotool", type=Path, required=True)
-    parser.add_argument("--forwarding", type=Path, required=True, help="ds5-bridge.uf2")
-    parser.add_argument("--receiver", type=Path, required=True, help="fishing_pico_rx.bin")
+    parser.add_argument("--picotool", type=Path)
+    parser.add_argument("--forwarding", type=Path, help="ds5-bridge.uf2")
+    parser.add_argument("--receiver", type=Path, help="fishing_pico_rx.bin")
+    parser.add_argument("--rollback", type=Path, help="Standalone UF2 with the SDK workaround block")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    inputs = (args.picotool, args.forwarding, args.receiver)
+    if args.rollback and any(inputs):
+        parser.error("--rollback cannot be combined with --picotool, --forwarding or --receiver")
+    if not args.rollback and not all(inputs):
+        parser.error("Dual-mode packaging requires --picotool, --forwarding and --receiver")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    package(args.picotool, args.forwarding, args.receiver, args.output)
+    if args.rollback:
+        package_rollback(args.rollback, args.output)
+    else:
+        package(args.picotool, args.forwarding, args.receiver, args.output)
 
 
 if __name__ == "__main__":

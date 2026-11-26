@@ -30,11 +30,15 @@ $taskRoot = 'W:\Codex\2026-11-27\task'
   -PicotoolDir 'W:\DualSensePi\analysis-sources\macro-deps\picotool\picotool'
 ```
 
-The final file is `pico2w-dual-mode.uf2` under the selected build root. The script uses picotool only on files. It generates the RP2350-E10 marker, checks both image vectors and all flash pages, and verifies the fishing image's hash. The firmware uses a one-shot watchdog scratch request and the RP2350 Boot ROM's `chain_image` to map fishing into its normal XIP run address. Normal boot always starts forwarding. The installer contains no partition table, and the image windows are physical flash offsets 0-1 MiB and 1-2 MiB. Flash at offsets `0x3dc000` through `0x3fffff`, including existing macro records and the final four sectors holding Bluetooth/config storage and its fallback, lies outside every installer erase sector.
+The final file is `pico2w-dual-mode.uf2` under the selected build root. The script uses picotool only on files. It places the RP2350-E10 workaround block in an unused sector at flash offset `0x1ff000`, checks both image vectors and all flash pages, and verifies the fishing image's hash. RP2350 A2 can erase the workaround sector. Later revisions ignore the tagged block. The rollback images place their workaround block in the unused sector at offset `0x0ff000`. The firmware uses a one-shot watchdog scratch request and the RP2350 Boot ROM's `chain_image` to map fishing into its normal XIP run address. Normal boot always starts forwarding. The installer contains no partition table, and the image windows are physical flash offsets 0-1 MiB and 1-2 MiB. Flash at offsets `0x3dc000` through `0x3fffff`, including existing macro records and the final four sectors holding Bluetooth/config storage and its fallback, lies outside every installer erase sector.
 
 ## Install or roll back
 
-With the Pico unplugged, hold BOOTSEL, plug it into the PC and release BOOTSEL when the `RP2350` drive appears. Copy **only** `pico2w-dual-mode.uf2` to that drive for dual mode. To roll back, repeat ROM BOOTSEL with the previous known-good standalone UF2, or use one of the bundled standalone rollback images. Do not use a flash-nuke or whole-chip erase for install or rollback. A standalone image replaces the primary boot path. The alternate image can remain in its unused flash window.
+To package a standalone build for rollback, run `python tools/package_dual.py --rollback <standalone-input.uf2> --output <rollback.uf2>`.
+
+The bundled UF2s target a factory or unpartitioned Pico 2 W. An existing flash partition table can redirect BOOTSEL writes. Verify the flash layout first if the board previously ran partitioned firmware.
+
+With the Pico unplugged, hold BOOTSEL, plug it into the PC and release BOOTSEL when the `RP2350` drive appears. Copy **only** `pico2w-dual-mode.uf2` to that drive for dual mode. To roll back, repeat ROM BOOTSEL with one of the bundled standalone rollback images. An older standalone UF2 with the default RP2350-E10 workaround block can erase the final sector on RP2350 A2. Do not use a flash-nuke or whole-chip erase for install or rollback. A standalone image replaces the primary boot path. The alternate image can remain in its unused flash window.
 
 ## Bench checklist
 

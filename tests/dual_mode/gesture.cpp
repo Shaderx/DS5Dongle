@@ -91,6 +91,23 @@ int main() {
     CHECK(!button.forget_pending(145020));
     CHECK(gesture_at(button, 146000, 100) == Action::Switch);
 
+    Bootsel near_deadline;
+    prime(near_deadline);
+    CHECK(gesture_at(near_deadline, 1000, 15000) == Action::None);
+    // The tap starts during confirmation even when it debounces after expiry.
+    CHECK(gesture_at(near_deadline, 26010, 100) == Action::None);
+    CHECK(gesture_at(near_deadline, 26500, 100) == Action::Switch);
+
+    Bootsel confirm_before_deadline;
+    prime(confirm_before_deadline);
+    CHECK(gesture_at(confirm_before_deadline, 1000, 15000) == Action::None);
+    CHECK(gesture_at(confirm_before_deadline, 24010, 2000) == Action::Forget);
+
+    Bootsel confirm_at_deadline;
+    prime(confirm_at_deadline);
+    CHECK(gesture_at(confirm_at_deadline, 1000, 15000) == Action::None);
+    CHECK(gesture_at(confirm_at_deadline, 24020, 2000) == Action::None);
+
     Bootsel wrap;
     prime(wrap, 0xFFFFFF80);
     CHECK(gesture_at(wrap, 0xFFFFFFC0, 100) == Action::Switch);

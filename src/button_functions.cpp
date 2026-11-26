@@ -124,7 +124,10 @@ void button_check() {
     bt_dual_task();
     if (valid) {
         switch (gesture.sample(now, pressed, true)) {
-            case dual_mode::Action::Switch: dual_mode::switch_mode(true); break;
+            case dual_mode::Action::Switch:
+                bt_blacklist_persist_if_dirty(true);
+                dual_mode::switch_mode(true);
+                break;
             case dual_mode::Action::Pair: bt_bootsel_click_action(); break;
             case dual_mode::Action::Forget: bt_bootsel_hold_action(); break;
             case dual_mode::Action::None: break;

@@ -338,12 +338,12 @@ static void bt_blacklist_remove(bd_addr_t addr) {
 // modification, persist it to flash. The settle window ensures we never
 // take the flash blackout while the controller is still negotiating its
 // initial HID/audio state right after pair completion.
-void bt_blacklist_persist_if_dirty() {
+void bt_blacklist_persist_if_dirty(bool before_reboot) {
     if (!bt_blacklist_dirty) return;
     uint32_t now = to_ms_since_boot(get_absolute_time());
-    if (now - bt_blacklist_dirty_ms < 5000) return;
+    if (!before_reboot && now - bt_blacklist_dirty_ms < 5000) return;
     bt_blacklist_dirty = false;
-    printf("[BLACKLIST] Settle window elapsed, persisting deferred change\n");
+    printf("[BLACKLIST] Persisting deferred change\n");
     bt_blacklist_persist();
 }
 
@@ -677,6 +677,15 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
 
         case HCI_EVENT_CONNECTION_COMPLETE: {
             const uint8_t status = hci_event_connection_complete_get_status(packet);
+#if ENABLE_DUAL_MODE
+            if (status != ERROR_CODE_SUCCESS) {
+                // A failed incoming request must not cancel the page to our target.
+                bd_addr_t failed_addr;
+                hci_event_connection_complete_get_bd_addr(packet, failed_addr);
+                if (dual_dial == Dial::None || bd_addr_cmp(failed_addr, current_device_addr) != 0
+                    || acl_handle != HCI_CON_HANDLE_INVALID) break;
+            }
+#endif
             if (status == 0) {
                 const hci_con_handle_t handle = hci_event_connection_complete_get_connection_handle(packet);
                 bd_addr_t conn_addr;
@@ -1056,6 +1065,13 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
         case L2CAP_EVENT_CHANNEL_OPENED: {
             const uint8_t status = l2cap_event_channel_opened_get_status(packet);
             const uint16_t local_cid = l2cap_event_channel_opened_get_local_cid(packet);
+#if ENABLE_DUAL_MODE
+            const auto handle = l2cap_event_channel_opened_get_handle(packet);
+            if (acl_handle == HCI_CON_HANDLE_INVALID || handle != acl_handle) {
+                if (status == ERROR_CODE_SUCCESS) l2cap_disconnect(local_cid);
+                break;
+            }
+#endif
             if (status == 0) {
                 const uint16_t psm = l2cap_event_channel_opened_get_psm(packet);
                 if (psm == PSM_HID_CONTROL) {
@@ -1150,6 +1166,13 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
 
         case L2CAP_EVENT_INCOMING_CONNECTION: {
             const uint16_t local_cid = l2cap_event_incoming_connection_get_local_cid(packet);
+#if ENABLE_DUAL_MODE
+            if (acl_handle == HCI_CON_HANDLE_INVALID
+                || l2cap_event_incoming_connection_get_handle(packet) != acl_handle) {
+                l2cap_decline_connection(local_cid);
+                break;
+            }
+#endif
             const uint16_t psm = l2cap_event_incoming_connection_get_psm(packet);
             printf("[L2CAP] Incoming connection psm=0x%04X cid=0x%04X\n", psm, local_cid);
             l2cap_accept_connection(local_cid);

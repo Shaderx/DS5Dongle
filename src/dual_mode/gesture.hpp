@@ -24,7 +24,7 @@ public:
         stable_ = pressed;
         if (pressed) {
             started_at_ = changed_at_;
-            confirming_press_ = forget_pending(now);
+            confirming_press_ = forget_pending(changed_at_);
             return Action::None;
         }
         if (!armed_) {
@@ -37,7 +37,7 @@ public:
             forget_pending_ = false;
             confirming_press_ = false;
             return duration >= 2000 && duration < 5000
-                       && now - forget_at_ < 10000 ? Action::Forget : Action::None;
+                       && changed_at_ - forget_at_ < 10000 ? Action::Forget : Action::None;
         }
         forget_pending_ = false;
         if (duration < 1000) return Action::Switch;
